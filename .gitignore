@@ -1,0 +1,37 @@
+venv/
+__pycache__/
+*.pyc
+.env
+mass_comm.db
+test_guid.db
+node_modules/
+.DS_Store
+
+# Python cache and test files
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+venv/
+.venv/
+
+# Node dependencies
+node_modules/
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs and temporary output
+*.log
+
+# IDE and operating system
+.DS_Store
+.vscode/
