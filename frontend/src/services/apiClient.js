@@ -1,7 +1,20 @@
 import axios from 'axios';
 
+export function buildApiBaseUrl(rawUrl) {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return '/api/v1';
+  }
+  if (trimmed.endsWith('/api/v1')) {
+    return trimmed;
+  }
+  return `${trimmed}/api/v1`;
+}
+
+export const API_BASE_URL = buildApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
+
 const apiClient = axios.create({
-  baseURL: '/api/v1',
+  baseURL: API_BASE_URL,
   headers: {
     'Content-Type': 'application/json',
   },

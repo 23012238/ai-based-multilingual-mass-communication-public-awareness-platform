@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { CheckCircle2, MessageSquare, AlertCircle } from 'lucide-react';
+import apiClient from '../services/apiClient';
 
 export const PublicFeedback = () => {
   const [searchParams] = useSearchParams();
@@ -38,26 +39,16 @@ export const PublicFeedback = () => {
     setError(null);
 
     try {
-      const response = await fetch('/api/v1/engagement/feedback', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          token,
-          sentiment,
-          feedback_text: feedbackText,
-        }),
+      await apiClient.post('/engagement/feedback', {
+        token,
+        sentiment,
+        feedback_text: feedbackText,
       });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || 'Failed to submit feedback');
-      }
 
       setIsSuccess(true);
     } catch (err) {
-      setError(err.message);
+      const detail = err.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : (err.message || 'Failed to submit feedback'));
     } finally {
       setIsSubmitting(false);
     }
