@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     EMAIL_FROM: Optional[str] = None
     SMTP_FROM_EMAIL: Optional[str] = None
     SMTP_FROM_NAME: str = "MassComm AI Team"
+    # Brevo Email API Configuration
+    BREVO_API_KEY: Optional[str] = None
+    BREVO_FROM_EMAIL: Optional[str] = None
     FRONTEND_URL: str = "http://localhost:3000"
     BACKEND_URL: str = "http://localhost:8000"
 
@@ -121,6 +124,27 @@ class Settings(BaseSettings):
         if pwd in placeholders or "placeholder" in pwd or "your_16_character" in pwd:
             return True
         return False
+
+    def is_brevo_configured(self) -> bool:
+        """Check if required Brevo API settings are populated."""
+        return bool((self.BREVO_API_KEY or "").strip() and (self.BREVO_FROM_EMAIL or "").strip())
+
+    def get_brevo_log_summary(self) -> str:
+        """Generate formatted startup log summary for Brevo without exposing API key."""
+        api_key = (self.BREVO_API_KEY or "").strip()
+        from_email = (self.BREVO_FROM_EMAIL or "").strip()
+        if api_key and from_email:
+            return (
+                f"Loaded Brevo Email API configuration successfully.\n"
+                f"  BREVO_API_KEY_SET=True (length={len(api_key)})\n"
+                f"  BREVO_FROM_EMAIL={self.mask_email_user(from_email)}"
+            )
+        missing = []
+        if not api_key:
+            missing.append("BREVO_API_KEY")
+        if not from_email:
+            missing.append("BREVO_FROM_EMAIL")
+        return f"Brevo Email API configuration incomplete. Missing: {', '.join(missing)}"
 
     def is_smtp_configured(self) -> bool:
         """Check if all required SMTP settings are populated."""

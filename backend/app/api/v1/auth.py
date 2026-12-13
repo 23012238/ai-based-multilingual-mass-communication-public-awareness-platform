@@ -1,4 +1,3 @@
-import smtplib
 import random
 import re
 from datetime import datetime, timezone, timedelta
@@ -56,12 +55,12 @@ async def register_initiate(
     Initiate Email Verification Account Registration.
     Checks dual email uniqueness in users and pending_registrations.
     Enforces password complexity policy and sanitizes spaces/tabs/newlines.
-    Sends 6-digit OTP email via Gmail SMTP.
+    Sends 6-digit OTP email via Brevo Email API.
     """
     email_str = body.email.strip().lower()
     full_name_str = body.full_name.strip()
     dept_str = (body.department or "Public Awareness").strip()
-    role_enum = body.role or UserRole.CAMPAIGN_MANAGER
+    role_enum = body.role or UserRole.CAMPAIGN_PERSON
 
     # Password Sanitization & Policy Validation
     raw_pass = body.password
@@ -148,10 +147,12 @@ async def register_initiate(
         )
 
     # Generate 6-Digit OTP and Hash Password & OTP with Bcrypt
+    logger.info(f"[REGISTRATION OTP] OTP generation started for email={email_str}")
     code = f"{random.randint(100000, 999999)}"
     otp_hash = get_password_hash(code)
     password_hash = get_password_hash(raw_pass)
     expires_at = now_utc + timedelta(minutes=2)
+    logger.info(f"[REGISTRATION OTP] OTP generated successfully for email={email_str}, expires_at={expires_at.isoformat()}")
 
     new_pending = PendingRegistration(
         email=email_str,
@@ -167,13 +168,8 @@ async def register_initiate(
     db.add(new_pending)
     await db.commit()
 
-    print("\n" + "=" * 65)
-    print(f"REGISTRATION OTP VERIFICATION CODE FOR: {email_str}")
-    print(f"CODE: {code}")
-    print(f"EXPIRATION UTC: {expires_at}")
-    print("=" * 65 + "\n")
-
-    # Send Registration OTP Email via Gmail SMTP
+    # Send Registration OTP Email via Brevo Email API
+    logger.info(f"[REGISTRATION OTP] Sending registration OTP email via Brevo for email={email_str}")
     try:
         EmailService.send_registration_otp_email(
             recipient_email=email_str,
@@ -182,8 +178,14 @@ async def register_initiate(
             department=dept_str,
             role=role_enum.value if hasattr(role_enum, 'value') else str(role_enum)
         )
+        logger.info(f"[REGISTRATION OTP] Registration OTP email delivered to Brevo for email={email_str}")
     except Exception as exc:
-        logger.error(f"SMTP failure sending registration OTP email to {email_str}: {exc}")
+        logger.error(f"[REGISTRATION OTP] Failed to send registration OTP email to {email_str}: {exc}")
+        try:
+            await db.delete(new_pending)
+            await db.commit()
+        except Exception as cleanup_exc:
+            logger.error(f"[REGISTRATION OTP] Failed to clean up pending registration for {email_str}: {cleanup_exc}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to send verification code. Please try again."
@@ -248,7 +250,7 @@ async def register_verify(
     try:
         role_enum = UserRole(role_val)
     except Exception:
-        role_enum = UserRole.CAMPAIGN_MANAGER
+        role_enum = UserRole.CAMPAIGN_PERSON
 
     new_user = User(
         full_name=pending.full_name,
@@ -305,9 +307,11 @@ async def register_resend_code(
             detail="Verification blocked for 15 minutes due to multiple failed attempts."
         )
 
+    logger.info(f"[REGISTRATION OTP RESEND] OTP generation started for email={email_str}")
     code = f"{random.randint(100000, 999999)}"
     otp_hash = get_password_hash(code)
     expires_at = now_utc + timedelta(minutes=2)
+    logger.info(f"[REGISTRATION OTP RESEND] OTP generated successfully for email={email_str}, expires_at={expires_at.isoformat()}")
 
     pending.otp_hash = otp_hash
     pending.attempt_count = 0
@@ -315,12 +319,7 @@ async def register_resend_code(
     pending.updated_at = now_utc
     await db.commit()
 
-    print("\n" + "=" * 65)
-    print(f"RESENT REGISTRATION OTP CODE FOR: {email_str}")
-    print(f"NEW CODE: {code}")
-    print(f"EXPIRATION UTC: {expires_at}")
-    print("=" * 65 + "\n")
-
+    logger.info(f"[REGISTRATION OTP RESEND] Sending registration OTP email via Brevo for email={email_str}")
     try:
         EmailService.send_registration_otp_email(
             recipient_email=email_str,
@@ -329,8 +328,9 @@ async def register_resend_code(
             department=pending.department,
             role=pending.role
         )
+        logger.info(f"[REGISTRATION OTP RESEND] Registration OTP email delivered to Brevo for email={email_str}")
     except Exception as exc:
-        logger.error(f"SMTP failure resending registration OTP email: {exc}")
+        logger.error(f"[REGISTRATION OTP RESEND] Failed to resend registration OTP email to {email_str}: {exc}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to send verification code. Please try again."
@@ -387,7 +387,7 @@ async def register(
         full_name=user_in.full_name,
         email=user_in.email,
         hashed_password=get_password_hash(user_in.password),
-        role=user_in.role or UserRole.CAMPAIGN_MANAGER,
+        role=user_in.role or UserRole.CAMPAIGN_PERSON,
         department=user_in.department or "Public Awareness",
         is_active=True
     )
@@ -658,9 +658,11 @@ async def forgot_password(
         await db.commit()
 
         # Generate 6-digit OTP
+        logger.info(f"[PASSWORD RESET OTP] OTP generation started for email={user.email}")
         code = f"{random.randint(100000, 999999)}"
         otp_hash = get_password_hash(code)
         expires_at = datetime.utcnow() + timedelta(minutes=2)
+        logger.info(f"[PASSWORD RESET OTP] OTP generated successfully for email={user.email}, expires_at={expires_at.isoformat()}")
 
         new_token = PasswordResetToken(
             user_id=user.id,
@@ -674,22 +676,22 @@ async def forgot_password(
         db.add(new_token)
         await db.commit()
 
-        # Print OTP to backend console for developer visibility
-        print("\n" + "=" * 60)
-        print(f"OTP VERIFICATION CODE FOR: {user.email}")
-        print(f"CODE: {code}")
-        print(f"EXPIRATION UTC: {expires_at}")
-        print("=" * 60 + "\n")
-
-        # Send Email via SMTP
+        # Send Email via Brevo Email API
+        logger.info(f"[PASSWORD RESET OTP] Sending password reset OTP email via Brevo for email={user.email}")
         try:
             EmailService.send_verification_code_email(
                 recipient_email=user.email,
                 verification_code=code,
                 recipient_name=user.full_name
             )
+            logger.info(f"[PASSWORD RESET OTP] Password reset OTP email delivered to Brevo for email={user.email}")
         except Exception as exc:
-            logger.error(f"SMTP failure sending OTP email to {user.email}: {exc}")
+            logger.error(f"[PASSWORD RESET OTP] Failed to send password reset OTP email to {user.email}: {exc}")
+            try:
+                await db.delete(new_token)
+                await db.commit()
+            except Exception as cleanup_exc:
+                logger.error(f"[PASSWORD RESET OTP] Failed to clean up reset token for {user.email}: {cleanup_exc}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Unable to send verification code. Please try again."
@@ -797,9 +799,11 @@ async def resend_reset_code(
         await db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user.id))
         await db.commit()
 
+        logger.info(f"[PASSWORD RESET OTP RESEND] OTP generation started for email={user.email}")
         code = f"{random.randint(100000, 999999)}"
         otp_hash = get_password_hash(code)
         expires_at = datetime.utcnow() + timedelta(minutes=2)
+        logger.info(f"[PASSWORD RESET OTP RESEND] OTP generated successfully for email={user.email}, expires_at={expires_at.isoformat()}")
 
         new_token = PasswordResetToken(
             user_id=user.id,
@@ -813,21 +817,21 @@ async def resend_reset_code(
         db.add(new_token)
         await db.commit()
 
-        # Print OTP to backend console
-        print("\n" + "=" * 60)
-        print(f"RESENT OTP VERIFICATION CODE FOR: {user.email}")
-        print(f"NEW CODE: {code}")
-        print(f"EXPIRATION UTC: {expires_at}")
-        print("=" * 60 + "\n")
-
+        logger.info(f"[PASSWORD RESET OTP RESEND] Sending password reset OTP email via Brevo for email={user.email}")
         try:
             EmailService.send_verification_code_email(
                 recipient_email=user.email,
                 verification_code=code,
                 recipient_name=user.full_name
             )
+            logger.info(f"[PASSWORD RESET OTP RESEND] Password reset OTP email delivered to Brevo for email={user.email}")
         except Exception as exc:
-            logger.error(f"SMTP failure resending OTP email: {exc}")
+            logger.error(f"[PASSWORD RESET OTP RESEND] Failed to resend password reset OTP email to {user.email}: {exc}")
+            try:
+                await db.delete(new_token)
+                await db.commit()
+            except Exception as cleanup_exc:
+                logger.error(f"[PASSWORD RESET OTP RESEND] Failed to clean up reset token for {user.email}: {cleanup_exc}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Unable to send verification code. Please try again."

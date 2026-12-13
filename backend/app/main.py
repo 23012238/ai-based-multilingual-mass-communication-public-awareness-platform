@@ -31,7 +31,8 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Database schema initialization warning: {e}")
 
-    # Verify & Log SMTP Email Configuration Status
+    # Verify & Log Email Configuration Status
+    logger.info(settings.get_brevo_log_summary())
     logger.info(settings.get_smtp_log_summary())
 
     try:

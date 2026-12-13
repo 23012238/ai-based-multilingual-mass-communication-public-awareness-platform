@@ -1,13 +1,127 @@
+import json
 import smtplib
 import socket
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Optional
+import httpx
 from backend.app.config.settings import settings
 from backend.app.utils.logger import logger
 
 class EmailService:
+    BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+    BREVO_TIMEOUT_SECONDS = 15.0
+
+    @staticmethod
+    def verify_brevo_config() -> tuple[str, str]:
+        """
+        Verify that required Brevo API settings are present in configuration.
+        Returns (api_key, from_email) or raises ValueError if missing.
+        """
+        api_key = (settings.BREVO_API_KEY or "").strip()
+        from_email = (settings.BREVO_FROM_EMAIL or "").strip()
+
+        missing_vars = []
+        if not api_key:
+            missing_vars.append("BREVO_API_KEY")
+        if not from_email:
+            missing_vars.append("BREVO_FROM_EMAIL")
+
+        if missing_vars:
+            err_msg = f"Brevo configuration is incomplete. Missing environment variables: {', '.join(missing_vars)}"
+            logger.error(err_msg)
+            raise ValueError(err_msg)
+
+        return api_key, from_email
+
+    @classmethod
+    def send_brevo_email(
+        cls,
+        recipient_email: str,
+        subject: str,
+        html_content: str,
+        recipient_name: Optional[str] = None,
+        sender_name: Optional[str] = None,
+    ) -> bool:
+        """
+        Send an HTML transactional email via the Brevo HTTPS API.
+        Never logs API keys or sensitive authentication payloads.
+        """
+        api_key, from_email = cls.verify_brevo_config()
+        effective_sender_name = sender_name or settings.SMTP_FROM_NAME or "MassComm AI Team"
+
+        to_entry = {"email": recipient_email}
+        if recipient_name:
+            to_entry["name"] = recipient_name
+
+        payload = {
+            "sender": {
+                "name": effective_sender_name,
+                "email": from_email,
+            },
+            "to": [to_entry],
+            "subject": subject,
+            "htmlContent": html_content,
+        }
+
+        headers = {
+            "accept": "application/json",
+            "api-key": api_key,
+            "content-type": "application/json",
+        }
+
+        logger.info(
+            f"[BREVO API REQUEST STARTED] Endpoint={cls.BREVO_API_URL}, Recipient={recipient_email}, From={from_email}, Subject={subject}"
+        )
+
+        try:
+            with httpx.Client(timeout=cls.BREVO_TIMEOUT_SECONDS) as client:
+                response = client.post(cls.BREVO_API_URL, json=payload, headers=headers)
+            logger.info(
+                f"[BREVO API RESPONSE] Recipient={recipient_email}, StatusCode={response.status_code}"
+            )
+            response.raise_for_status()
+
+            message_id = None
+            try:
+                resp_data = response.json()
+                if isinstance(resp_data, dict):
+                    message_id = resp_data.get("messageId")
+            except ValueError:
+                pass
+
+            logger.info(
+                f"[BREVO EMAIL SUCCESS] Recipient={recipient_email}, StatusCode={response.status_code}, MessageId={message_id}"
+            )
+            return True
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else "unknown"
+            detail = "HTTP error from Brevo API"
+            if exc.response is not None:
+                try:
+                    err_json = exc.response.json()
+                    if isinstance(err_json, dict):
+                        detail = str(err_json.get("message") or err_json.get("code") or detail)
+                except (ValueError, json.JSONDecodeError):
+                    raw_text = (exc.response.text or "").strip()
+                    if raw_text:
+                        detail = raw_text[:200]
+            logger.error(
+                f"[BREVO EMAIL FAILURE] Recipient={recipient_email}, Status={status_code}, Reason={detail}"
+            )
+            raise RuntimeError(f"Brevo API delivery failed with status {status_code}: {detail}") from None
+        except httpx.TimeoutException:
+            logger.error(
+                f"[BREVO EMAIL FAILURE] Recipient={recipient_email}, Reason=Request timed out after {cls.BREVO_TIMEOUT_SECONDS}s"
+            )
+            raise RuntimeError("Brevo API delivery timed out.") from None
+        except httpx.RequestError as exc:
+            logger.error(
+                f"[BREVO EMAIL FAILURE] Recipient={recipient_email}, Reason=Network error ({type(exc).__name__})"
+            )
+            raise RuntimeError(f"Brevo API network error ({type(exc).__name__}).") from None
+
     @staticmethod
     def verify_smtp_config() -> None:
         """
@@ -43,19 +157,11 @@ class EmailService:
     @classmethod
     def send_verification_code_email(cls, recipient_email: str, verification_code: str, recipient_name: Optional[str] = None) -> bool:
         """
-        Sends 6-digit OTP verification code via Gmail SMTP for password reset.
+        Sends 6-digit OTP verification code via Brevo API for password reset.
         """
         start_time = datetime.now(timezone.utc)
         logger.info(f"[EMAIL DELIVERY ATTEMPT] Type=OTP_CODE, Recipient={recipient_email}, Timestamp={start_time.isoformat()}")
 
-        try:
-            cls.verify_smtp_config()
-        except ValueError as ve:
-            logger.error(f"[EMAIL DELIVERY FAILURE] Recipient={recipient_email}, Reason={str(ve)}")
-            raise ve
-
-        clean_pwd = settings.clean_smtp_password()
-        sender_email = settings.effective_email_from
         sender_name = settings.SMTP_FROM_NAME or "MassComm AI Team"
 
         html_content = f"""
@@ -126,44 +232,19 @@ class EmailService:
         </html>
         """
 
-        import email.utils
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = "Password Reset Verification Code"
-        msg["From"] = f"{sender_name} <{sender_email}>"
-        msg["To"] = recipient_email
-        msg["Date"] = email.utils.formatdate(localtime=False)
-        msg["Message-ID"] = email.utils.make_msgid(domain="gmail.com")
-        msg["Reply-To"] = sender_email
-        msg.attach(MIMEText(html_content, "html"))
-
-        server = None
         try:
-            if settings.SMTP_TLS:
-                server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-            else:
-                server = smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-
-            server.login(settings.SMTP_USERNAME, clean_pwd)
-            smtp_response = server.sendmail(sender_email, [recipient_email], msg.as_string())
-            server.quit()
-            server = None
-
-            logger.info(f"[EMAIL DELIVERY SUCCESS] Recipient={recipient_email}, SMTP_Response={smtp_response}")
+            cls.send_brevo_email(
+                recipient_email=recipient_email,
+                subject="Password Reset Verification Code",
+                html_content=html_content,
+                recipient_name=recipient_name,
+                sender_name=sender_name,
+            )
+            logger.info(f"[EMAIL DELIVERY SUCCESS] Type=OTP_CODE, Recipient={recipient_email}")
             return True
-
         except Exception as err:
-            logger.error(f"[EMAIL DELIVERY FAILURE] Recipient={recipient_email}, Reason={str(err)}")
+            logger.error(f"[EMAIL DELIVERY FAILURE] Type=OTP_CODE, Recipient={recipient_email}, Reason={str(err)}")
             raise err
-        finally:
-            if server:
-                try:
-                    server.quit()
-                except Exception:
-                    pass
 
     @classmethod
     def send_registration_otp_email(
@@ -175,21 +256,13 @@ class EmailService:
         role: str
     ) -> bool:
         """
-        Sends 6-digit OTP verification code for new user registration.
+        Sends 6-digit OTP verification code for new user registration via Brevo API.
         Subject: Account Verification Code - MassComm AI
         Includes Full Name, Department, Role, Expiry (2 mins), Support Email.
         """
         start_time = datetime.now(timezone.utc)
         logger.info(f"[EMAIL DELIVERY ATTEMPT] Type=REGISTRATION_OTP, Recipient={recipient_email}, Timestamp={start_time.isoformat()}")
 
-        try:
-            cls.verify_smtp_config()
-        except ValueError as ve:
-            logger.error(f"[REGISTRATION OTP EMAIL FAILURE] Recipient={recipient_email}, Reason={str(ve)}")
-            raise ve
-
-        clean_pwd = settings.clean_smtp_password()
-        sender_email = settings.effective_email_from
         sender_name = settings.SMTP_FROM_NAME or "MassComm AI Security"
 
         html_content = f"""
@@ -296,43 +369,19 @@ class EmailService:
         </html>
         """
 
-        import email.utils
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = "Account Verification Code - MassComm AI"
-        msg["From"] = f"{sender_name} <{sender_email}>"
-        msg["To"] = recipient_email
-        msg["Date"] = email.utils.formatdate(localtime=False)
-        msg["Message-ID"] = email.utils.make_msgid(domain="gmail.com")
-        msg["Reply-To"] = sender_email
-        msg.attach(MIMEText(html_content, "html"))
-
-        server = None
         try:
-            if settings.SMTP_TLS:
-                server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-            else:
-                server = smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-
-            server.login(settings.SMTP_USERNAME, clean_pwd)
-            smtp_response = server.sendmail(sender_email, [recipient_email], msg.as_string())
-            server.quit()
-            server = None
-
-            logger.info(f"[REGISTRATION OTP SUCCESS] Recipient={recipient_email}, SMTP_Response={smtp_response}")
+            cls.send_brevo_email(
+                recipient_email=recipient_email,
+                subject="Account Verification Code - MassComm AI",
+                html_content=html_content,
+                recipient_name=recipient_name,
+                sender_name=sender_name,
+            )
+            logger.info(f"[REGISTRATION OTP SUCCESS] Recipient={recipient_email}")
             return True
         except Exception as err:
             logger.error(f"[REGISTRATION OTP FAILURE] Recipient={recipient_email}, Reason={str(err)}")
             raise err
-        finally:
-            if server:
-                try:
-                    server.quit()
-                except Exception:
-                    pass
 
     @classmethod
     def send_welcome_email(
@@ -343,7 +392,7 @@ class EmailService:
         role: str
     ) -> bool:
         """
-        Sends Welcome Email after account creation completes.
+        Sends Welcome Email after account creation completes via Brevo API.
         Subject: Welcome to MassComm AI
         Non-blocking: Catches exceptions and logs errors without throwing.
         """
@@ -351,14 +400,6 @@ class EmailService:
         creation_time_str = start_time.strftime("%Y-%m-%d %H:%M:%S UTC")
         logger.info(f"[EMAIL DELIVERY ATTEMPT] Type=WELCOME_EMAIL, Recipient={recipient_email}, Timestamp={start_time.isoformat()}")
 
-        try:
-            cls.verify_smtp_config()
-        except Exception as ve:
-            logger.error(f"[WELCOME EMAIL SKIPPED] Recipient={recipient_email}, Reason={str(ve)}")
-            return False
-
-        clean_pwd = settings.clean_smtp_password()
-        sender_email = settings.effective_email_from
         sender_name = settings.SMTP_FROM_NAME or "MassComm AI Team"
         login_url = f"{settings.FRONTEND_URL.rstrip('/')}/login"
 
@@ -457,61 +498,30 @@ class EmailService:
         </html>
         """
 
-        import email.utils
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = "Welcome to MassComm AI"
-        msg["From"] = f"{sender_name} <{sender_email}>"
-        msg["To"] = recipient_email
-        msg["Date"] = email.utils.formatdate(localtime=False)
-        msg["Message-ID"] = email.utils.make_msgid(domain="gmail.com")
-        msg["Reply-To"] = sender_email
-        msg.attach(MIMEText(html_content, "html"))
-
-        server = None
         try:
-            if settings.SMTP_TLS:
-                server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-            else:
-                server = smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-
-            server.login(settings.SMTP_USERNAME, clean_pwd)
-            smtp_resp = server.sendmail(sender_email, [recipient_email], msg.as_string())
-            server.quit()
-            server = None
-
-            logger.info(f"[WELCOME EMAIL SUCCESS] Recipient={recipient_email}, SMTP_Response={smtp_resp}")
+            cls.send_brevo_email(
+                recipient_email=recipient_email,
+                subject="Welcome to MassComm AI",
+                html_content=html_content,
+                recipient_name=recipient_name,
+                sender_name=sender_name,
+            )
+            logger.info(f"[WELCOME EMAIL SUCCESS] Recipient={recipient_email}")
             return True
         except Exception as err:
             logger.error(f"[WELCOME EMAIL FAILED] Recipient={recipient_email}, Reason={str(err)}")
             return False
-        finally:
-            if server:
-                try:
-                    server.quit()
-                except Exception:
-                    pass
 
     @classmethod
     def send_password_changed_email(cls, recipient_email: str, recipient_name: Optional[str] = None) -> bool:
         """
-        Sends confirmation email after password reset completes successfully.
+        Sends confirmation email after password reset completes successfully via Brevo API.
+        Non-blocking: Catches exceptions and logs errors without throwing.
         """
         start_time = datetime.now(timezone.utc)
         current_time_str = start_time.strftime("%Y-%m-%d %H:%M:%S UTC")
         logger.info(f"[EMAIL DELIVERY ATTEMPT] Type=PASSWORD_CHANGED, Recipient={recipient_email}, Timestamp={start_time.isoformat()}")
 
-        try:
-            cls.verify_smtp_config()
-        except Exception as ve:
-            logger.error(f"[PASSWORD CHANGED EMAIL SKIPPED] Recipient={recipient_email}, Reason={str(ve)}")
-            return False
-
-        clean_pwd = settings.clean_smtp_password()
-        sender_email = settings.effective_email_from
         sender_name = settings.SMTP_FROM_NAME or "MassComm AI Security Team"
         greeting = recipient_name if recipient_name else "User"
 
@@ -580,43 +590,19 @@ class EmailService:
         </html>
         """
 
-        import email.utils
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = "Your Password Has Been Changed Successfully"
-        msg["From"] = f"{sender_name} <{sender_email}>"
-        msg["To"] = recipient_email
-        msg["Date"] = email.utils.formatdate(localtime=False)
-        msg["Message-ID"] = email.utils.make_msgid(domain="gmail.com")
-        msg["Reply-To"] = sender_email
-        msg.attach(MIMEText(html_content, "html"))
-
-        server = None
         try:
-            if settings.SMTP_TLS:
-                server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-            else:
-                server = smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12)
-                server.ehlo()
-
-            server.login(settings.SMTP_USERNAME, clean_pwd)
-            smtp_resp = server.sendmail(sender_email, [recipient_email], msg.as_string())
-            server.quit()
-            server = None
-
-            logger.info(f"[EMAIL DELIVERY SUCCESS] Type=PASSWORD_CHANGED, Recipient={recipient_email}, SMTP_Response={smtp_resp}")
+            cls.send_brevo_email(
+                recipient_email=recipient_email,
+                subject="Your Password Has Been Changed Successfully",
+                html_content=html_content,
+                recipient_name=recipient_name,
+                sender_name=sender_name,
+            )
+            logger.info(f"[EMAIL DELIVERY SUCCESS] Type=PASSWORD_CHANGED, Recipient={recipient_email}")
             return True
         except Exception as err:
             logger.error(f"[PASSWORD CHANGED EMAIL FAILED] Recipient={recipient_email}, Reason={str(err)}")
             return False
-        finally:
-            if server:
-                try:
-                    server.quit()
-                except Exception:
-                    pass
 
     @classmethod
     def send_campaign_assignment_email(cls, recipient_email: str, recipient_name: str, campaign_title: str) -> bool:
